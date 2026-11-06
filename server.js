@@ -40,7 +40,7 @@ app.get('/check-status', async (req, res) => {
     }
 });
 
-// --- 2. VERIFY TOKEN (Targeted Warning Logic) ---
+// --- 2. VERIFY TOKEN (Targeted Warning Logic + Fixed Order) ---
 app.get('/verify-token', async (req, res) => {
     const { token, deviceId } = req.query;
     if (!token || !deviceId) return res.status(400).json({ status: "Error", message: "Parameters missing!" });
@@ -51,26 +51,7 @@ app.get('/verify-token', async (req, res) => {
 
         if (!keyData) return res.status(404).json({ status: "Error", message: "Invalid Token" });
 
-        const now = new Date();
-        
-        // 1. Expiry Check
-        if (keyData.expiryDate && now > new Date(keyData.expiryDate)) {
-            return res.status(403).json({ status: "Expired", message: "Your subscription plan end please renew plan" });
-        }
-
-        // 2. Targeted Warning Logic (1 din bacha hai + Global Switch check)
-        let warningMsg = null;
-        const oneDayInMs = 24 * 60 * 60 * 1000;
-        const timeLeft = new Date(keyData.expiryDate) - now;
-
-        // Sirf tabhi warning jayegi agar:
-        // A) Database mein 'showWarning' true ho
-        // B) Expiry mein 1 din ya usse kam bacha ho
-        if (noticeData && noticeData.showWarning === true && timeLeft <= oneDayInMs && timeLeft > 0) {
-            warningMsg = "Savdhan! Aapka subscription kal khatam ho jayega. Please renew karein.";
-        }
-
-        // 3. New Activation
+        // 1. PEHLE: New Activation Check (Nayi key pehle activate hogi taaki expiry error na aaye)
         if (!keyData.isUsed || keyData.deviceId === "" || keyData.deviceId === "null") {
             keyData.isUsed = true;
             keyData.deviceId = deviceId;
@@ -79,15 +60,31 @@ app.get('/verify-token', async (req, res) => {
             return res.status(200).json({ status: "Success", message: "Activated Successfully" });
         }
 
-        // 4. Device Lock Check
-        if (keyData.deviceId === deviceId) {
-            return res.status(200).json({ 
-                status: "Success", 
-                message: warningMsg || "Success" 
-            });
-        } else {
+        // 2. DOOSRA: Device Lock Check
+        if (keyData.deviceId !== deviceId) {
             return res.status(403).json({ status: "Error", message: "Locked to another device!" });
         }
+
+        // 3. TEESRA: Expiry Check (Ab yeh sirf purani/activated keys ke liye chalega)
+        const now = new Date();
+        if (keyData.expiryDate && now > new Date(keyData.expiryDate)) {
+            return res.status(403).json({ status: "Expired", message: "Your subscription plan end please renew plan" });
+        }
+
+        // 4. Targeted Warning Logic (1 din bacha hai + Global Switch check)
+        let warningMsg = null;
+        const oneDayInMs = 24 * 60 * 60 * 1000;
+        const timeLeft = new Date(keyData.expiryDate) - now;
+
+        if (noticeData && noticeData.showWarning === true && timeLeft <= oneDayInMs && timeLeft > 0) {
+            warningMsg = "Savdhan! Aapka subscription kal khatam ho jayega. Please renew karein.";
+        }
+
+        return res.status(200).json({ 
+            status: "Success", 
+            message: warningMsg || "Success" 
+        });
+
     } catch (error) {
         res.status(500).json({ status: "Error", message: "Server Error: " + error.message });
     }
