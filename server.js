@@ -11,6 +11,7 @@ app.use(express.urlencoded({ extended: true }));
 const dbURI = process.env.MONGO_URI || "mongodb+srv://pankajptl7089_db_user:Pankaj%40123@cluster0.8qgtvpi.mongodb.net/DMS_Database?retryWrites=true&w=majority";
 
 const THIRTY_DAYS_MS = 30 * 24 * 60 * 60 * 1000;
+const DAY_MS = 24 * 60 * 60 * 1000;
 
 let connPromise = null;
 async function connectDB() {
@@ -39,6 +40,7 @@ const KeySchema = new mongoose.Schema({
     deviceId: { type: String, default: "" },
     isUsed: { type: Boolean, default: false },
     activatedAt: { type: Date },
+    lastSeen: { type: Date },
     expiryDate: { type: Date },
     manualExpire: { type: Boolean, default: false }
 });
@@ -68,34 +70,19 @@ function escapeHtml(str = "") {
         .replace(/'/g, "&#39;");
 }
 
-// Helper: Calculate 30-day login elapsed & countdown info
-function getCycleStats(keyData, now = new Date()) {
-    if (!keyData.isUsed && !keyData.expiryDate && !keyData.activatedAt) {
-        return {
-            hasCycle: false,
-            daysSinceLogin: 0,
-            daysRemaining: 30,
-            countdownText: "30 Days Full"
-        };
-    }
+function getKeyMetrics(k, now = new Date()) {
+    const startRef = k.activatedAt
+        ? new Date(k.activatedAt)
+        : (k.expiryDate ? new Date(new Date(k.expiryDate).getTime() - THIRTY_DAYS_MS) : null);
 
-    const expiry = keyData.expiryDate ? new Date(keyData.expiryDate) : new Date(now.getTime() + THIRTY_DAYS_MS);
-    const startDate = keyData.activatedAt
-        ? new Date(keyData.activatedAt)
-        : new Date(expiry.getTime() - THIRTY_DAYS_MS);
+    const usedDays = (k.isUsed && startRef)
+        ? Math.max(0, Math.floor((now - startRef) / DAY_MS))
+        : 0;
 
-    const msElapsed = Math.max(0, now - startDate);
-    const daysSinceLogin = Math.min(30, Math.floor(msElapsed / (1000 * 60 * 60 * 24)));
+    const msLeft = k.expiryDate ? (new Date(k.expiryDate) - now) : 0;
+    const daysLeft = msLeft > 0 ? Math.ceil(msLeft / DAY_MS) : 0;
 
-    const msLeft = expiry - now;
-    const daysRemaining = msLeft > 0 ? Math.ceil(msLeft / (1000 * 60 * 60 * 24)) : 0;
-
-    return {
-        hasCycle: true,
-        daysSinceLogin,
-        daysRemaining,
-        countdownText: msLeft > 0 ? `${daysRemaining} / 30 Days Left` : `0 / 30 Days Left`
-    };
+    return { usedDays, daysLeft };
 }
 
 // --- HELPER: VERIFY TOKEN HANDLER (GET & POST) ---
@@ -115,16 +102,18 @@ async function handleVerifyToken(req, res) {
             return res.status(404).json({ status: "Error", message: "Invalid Token" });
         }
 
+        const now = new Date();
+        keyData.lastSeen = now;
+
         if (keyData.manualExpire === true) {
+            await keyData.save();
             return res.status(403).json({
                 status: "Expired",
                 message: "Your subscription has been manually terminated."
             });
         }
 
-        const now = new Date();
-
-        // First-time activation: set 30-day expiry from current time
+        // First-time activation: 30 days
         if (!keyData.isUsed || keyData.deviceId === "" || keyData.deviceId === "null") {
             keyData.isUsed = true;
             keyData.deviceId = deviceId;
@@ -135,28 +124,32 @@ async function handleVerifyToken(req, res) {
             return res.status(200).json({
                 status: "Success",
                 message: "Activated Successfully. Valid for 30 days.",
-                daysSinceLogin: 0,
+                usedDays: 0,
                 daysRemaining: 30
             });
         }
 
         if (keyData.deviceId !== deviceId) {
+            await keyData.save();
             return res.status(403).json({ status: "Error", message: "Locked to another device!" });
         }
 
         if (keyData.expiryDate && now > new Date(keyData.expiryDate)) {
-            const stats = getCycleStats(keyData, now);
+            await keyData.save();
+            const metrics = getKeyMetrics(keyData, now);
             return res.status(403).json({
                 status: "Expired",
                 message: "Your subscription plan end please renew plan",
-                daysSinceLogin: stats.daysSinceLogin,
+                usedDays: metrics.usedDays,
                 daysRemaining: 0
             });
         }
 
+        await keyData.save();
+
         // --- LAST 2 DAYS WARNING LOGIC ---
-        const stats = getCycleStats(keyData, now);
-        const daysLeft = stats.daysRemaining;
+        const metrics = getKeyMetrics(keyData, now);
+        const daysLeft = metrics.daysLeft;
         const shouldShowWarning = noticeData ? noticeData.showWarning === true : true;
 
         let warningMsg = null;
@@ -167,7 +160,7 @@ async function handleVerifyToken(req, res) {
         return res.status(200).json({
             status: "Success",
             message: warningMsg || "Success",
-            daysSinceLogin: stats.daysSinceLogin,
+            usedDays: metrics.usedDays,
             daysRemaining: daysLeft
         });
 
@@ -191,14 +184,53 @@ app.get('/check-status', async (req, res) => {
 app.get('/verify-token', handleVerifyToken);
 app.post('/verify-token', handleVerifyToken);
 
-// --- 3. RENEW TOKEN ROUTE ---
-app.get('/renew-token', async (req, res) => {
-    const { token } = req.query;
-    if (!token) return res.status(400).json({ status: "Error", message: "Token missing!" });
+// --- 3. ADD KEY ---
+app.post('/add-key', async (req, res) => {
+    const newToken = (req.body.newToken || "").trim();
+    if (!newToken) return res.status(400).send("Key name required!");
 
     try {
-        const keyData = await Key.findOne({ token: token });
-        if (!keyData) return res.status(404).json({ status: "Error", message: "Token not found" });
+        const exists = await Key.findOne({ token: newToken });
+        if (exists) return res.status(400).send("Key already exists!");
+
+        await Key.create({ token: newToken });
+        res.redirect('/admin');
+    } catch (error) {
+        res.status(500).send("Error adding key: " + error.message);
+    }
+});
+
+// --- 4. RENAME TOKEN ---
+app.post('/rename-token', async (req, res) => {
+    const oldToken = (req.body.oldToken || "").trim();
+    const newToken = (req.body.newToken || "").trim();
+    if (!oldToken || !newToken) return res.status(400).send("Old and new token names required!");
+
+    try {
+        if (oldToken !== newToken) {
+            const duplicate = await Key.findOne({ token: newToken });
+            if (duplicate) return res.status(400).send("New key name already exists!");
+        }
+
+        const keyData = await Key.findOne({ token: oldToken });
+        if (!keyData) return res.status(404).send("Token not found");
+
+        keyData.token = newToken;
+        await keyData.save();
+        res.redirect('/admin');
+    } catch (error) {
+        res.status(500).send("Error renaming token: " + error.message);
+    }
+});
+
+// --- 5. RENEW TOKEN (30 DAYS) ---
+app.get('/renew-token', async (req, res) => {
+    const { token } = req.query;
+    if (!token) return res.status(400).send("Token missing!");
+
+    try {
+        const keyData = await Key.findOne({ token });
+        if (!keyData) return res.status(404).send("Token not found");
 
         const now = new Date();
         keyData.activatedAt = now;
@@ -212,14 +244,14 @@ app.get('/renew-token', async (req, res) => {
     }
 });
 
-// --- 4. EXPIRE TOKEN ROUTE ---
+// --- 6. EXPIRE TOKEN NOW ---
 app.get('/expire-token', async (req, res) => {
     const { token } = req.query;
-    if (!token) return res.status(400).json({ status: "Error", message: "Token missing!" });
+    if (!token) return res.status(400).send("Token missing!");
 
     try {
-        const keyData = await Key.findOne({ token: token });
-        if (!keyData) return res.status(404).json({ status: "Error", message: "Token not found" });
+        const keyData = await Key.findOne({ token });
+        if (!keyData) return res.status(404).send("Token not found");
 
         keyData.manualExpire = true;
         await keyData.save();
@@ -230,20 +262,23 @@ app.get('/expire-token', async (req, res) => {
     }
 });
 
-// --- 5. UPDATE DEVICE ID ROUTE ---
+// --- 7. UPDATE DEVICE ID (EMPTY = RESET) ---
 app.post('/update-device', async (req, res) => {
     const { token, deviceId } = req.body;
     if (!token) return res.status(400).send("Token missing!");
 
     try {
-        const keyData = await Key.findOne({ token: token });
+        const keyData = await Key.findOne({ token });
         if (!keyData) return res.status(404).send("Token not found");
 
-        const cleanDeviceId = (deviceId || "").trim();
-        keyData.deviceId = cleanDeviceId;
-        keyData.isUsed = cleanDeviceId.length > 0;
-        if (cleanDeviceId.length > 0 && !keyData.activatedAt) {
+        const cleanId = (deviceId || "").trim();
+        keyData.deviceId = cleanId;
+        keyData.isUsed = cleanId.length > 0;
+        if (cleanId.length > 0 && !keyData.activatedAt) {
             keyData.activatedAt = new Date();
+        }
+        if (cleanId.length === 0) {
+            keyData.activatedAt = undefined;
         }
         await keyData.save();
 
@@ -253,13 +288,38 @@ app.post('/update-device', async (req, res) => {
     }
 });
 
-// --- 6. UPDATE EXPIRY DATE ROUTE ---
+// --- 8. SET EXPIRY BY DAYS ---
+app.post('/set-days', async (req, res) => {
+    const { token, days } = req.body;
+    const numDays = Number(days);
+    if (!token || Number.isNaN(numDays)) return res.status(400).send("Valid token and days required!");
+
+    try {
+        const keyData = await Key.findOne({ token });
+        if (!keyData) return res.status(404).send("Token not found");
+
+        const now = new Date();
+        const newExpiry = new Date(now.getTime() + numDays * DAY_MS);
+        keyData.expiryDate = newExpiry;
+        if (!keyData.activatedAt) {
+            keyData.activatedAt = now;
+        }
+        keyData.manualExpire = newExpiry <= now ? keyData.manualExpire : false;
+        await keyData.save();
+
+        res.redirect('/admin');
+    } catch (error) {
+        res.status(500).send("Error setting days: " + error.message);
+    }
+});
+
+// --- 9. UPDATE EXPIRY BY DATE/TIME ---
 app.post('/update-expiry', async (req, res) => {
     const { token, expiryDate } = req.body;
     if (!token || !expiryDate) return res.status(400).send("Token or Expiry Date missing!");
 
     try {
-        const keyData = await Key.findOne({ token: token });
+        const keyData = await Key.findOne({ token });
         if (!keyData) return res.status(404).send("Token not found");
 
         const parsedDate = new Date(expiryDate);
@@ -280,7 +340,7 @@ app.post('/update-expiry', async (req, res) => {
     }
 });
 
-// --- 7. ADMIN DASHBOARD PANEL ---
+// --- 10. ADMIN DASHBOARD PANEL ---
 app.get('/admin', async (req, res) => {
     try {
         const keys = await Key.find({});
@@ -294,80 +354,108 @@ app.get('/admin', async (req, res) => {
                 <style>
                     body { font-family: Arial, sans-serif; margin: 16px; background: #f4f4f9; color: #222; }
                     h2 { color: #333; margin-bottom: 6px; }
-                    .top-bar { display: flex; flex-wrap: wrap; gap: 10px; align-items: center; justify-content: space-between; margin: 14px 0; }
-                    #searchBox { padding: 9px 12px; width: 320px; max-width: 100%; border: 1px solid #bbb; border-radius: 5px; font-size: 14px; }
+                    .toolbar { display: flex; flex-wrap: wrap; gap: 10px; align-items: center; justify-content: space-between; margin: 12px 0; }
+                    .add-form { display: flex; flex-wrap: wrap; gap: 8px; align-items: center; }
+                    .add-form input, #searchBox { padding: 8px 10px; border: 1px solid #bbb; border-radius: 5px; font-size: 13px; }
+                    #searchBox { width: 280px; max-width: 100%; }
+                    .btn-add { background: #0d6efd; color: white; border: none; padding: 8px 14px; border-radius: 5px; cursor: pointer; font-weight: bold; }
                     .table-wrap { overflow-x: auto; }
                     table { width: 100%; border-collapse: collapse; background: white; box-shadow: 0 2px 5px rgba(0,0,0,0.1); }
-                    th, td { padding: 10px; border: 1px solid #ddd; text-align: left; vertical-align: middle; font-size: 13px; }
+                    th, td { padding: 9px; border: 1px solid #ddd; text-align: left; vertical-align: middle; font-size: 12.5px; }
                     th { background-color: #007bff; color: white; }
                     tr:hover { background-color: #f8f9fa; }
-                    .inline-form { display: flex; gap: 5px; align-items: center; }
-                    .inline-form input { padding: 5px 7px; border: 1px solid #ccc; border-radius: 4px; font-size: 12px; }
-                    .btn-save { color: white; background: #17a2b8; border: none; padding: 6px 10px; border-radius: 4px; cursor: pointer; font-size: 12px; }
-                    .btn-expire { color: white; background: #dc3545; padding: 6px 10px; text-decoration: none; border-radius: 4px; margin-right: 5px; display: inline-block; font-size: 12px; }
-                    .btn-renew { color: white; background: #28a745; padding: 6px 10px; text-decoration: none; border-radius: 4px; display: inline-block; font-size: 12px; }
-                    .warn-badge { display: inline-block; margin-top: 4px; padding: 2px 6px; border-radius: 4px; background: #fff3cd; color: #856404; font-weight: bold; font-size: 11px; }
+                    .row-form { display: flex; flex-wrap: wrap; gap: 4px; align-items: center; margin-bottom: 4px; }
+                    .row-form input[type="text"], .row-form input[type="number"], .row-form input[type="datetime-local"] { padding: 4px 6px; border: 1px solid #ccc; border-radius: 4px; font-size: 12px; }
+                    .btn-sm { border: none; color: white; padding: 5px 8px; border-radius: 4px; cursor: pointer; text-decoration: none; font-size: 11.5px; display: inline-block; }
+                    .btn-blue { background: #0d6efd; }
+                    .btn-teal { background: #17a2b8; }
+                    .btn-red { background: #dc3545; }
+                    .btn-green { background: #28a745; }
+                    .warn-badge { display: inline-block; margin-top: 3px; padding: 2px 6px; border-radius: 4px; background: #fff3cd; color: #856404; font-weight: bold; font-size: 11px; }
                 </style>
             </head>
             <body>
                 <h2>🔑 DMS Database - Token Manager</h2>
-                <p>Search karein, Device ID ya Expiry Date change karein, 30-day login/countdown dekhein, aur token expire/renew karein.</p>
-                <div class="top-bar">
-                    <input type="text" id="searchBox" placeholder="🔍 Token, Device ID, Days ya Status search karein..." onkeyup="filterRows()" />
-                    <span id="countLabel" style="font-size:13px; color:#555;">Total: ${keys.length}</span>
+                <p>Yahan se aap nayi key add kar sakte hain, token ya device ID rename/update kar sakte hain, used days aur last seen dekh sakte hain, aur days ya date/time se expiry badal sakte hain.</p>
+
+                <div class="toolbar">
+                    <form class="add-form" method="POST" action="/add-key">
+                        <input type="text" name="newToken" placeholder="New key name (e.g. UserKey_01)" required />
+                        <button type="submit" class="btn-add">+ Add Key</button>
+                    </form>
+                    <div style="display:flex; gap:10px; align-items:center;">
+                        <input type="text" id="searchBox" placeholder="🔍 Token, Device ID ya Status search..." onkeyup="filterRows()" />
+                        <span id="countLabel" style="font-size:12.5px; color:#555;">Total: ${keys.length}</span>
+                    </div>
                 </div>
+
                 <div class="table-wrap">
                 <table id="keysTable">
                     <tr>
                         <th>Token Name</th>
-                        <th>Device ID (Change)</th>
-                        <th>30-Day Login & Countdown</th>
+                        <th>Device ID</th>
                         <th>Current Status</th>
-                        <th>Expiry Date (Change)</th>
-                        <th>Quick Actions</th>
+                        <th>Used Days</th>
+                        <th>Last Seen</th>
+                        <th>Expiry Date</th>
+                        <th>Actions</th>
                     </tr>
         `;
 
         keys.forEach(k => {
-            const stats = getCycleStats(k, now);
-            const isTimeExpired = k.expiryDate && now > new Date(k.expiryDate);
-            const isLast2Days = !k.manualExpire && !isTimeExpired && stats.hasCycle && stats.daysRemaining <= 2 && stats.daysRemaining > 0;
+            const isDateExpired = k.expiryDate && now > new Date(k.expiryDate);
+            const metrics = getKeyMetrics(k, now);
+            const isLast2Days = !k.manualExpire && !isDateExpired && k.isUsed && metrics.daysLeft <= 2 && metrics.daysLeft > 0;
 
             let statusText = "Unused (Fresh)";
             if (k.manualExpire) statusText = "❌ Manually Expired";
-            else if (isTimeExpired) statusText = "⌛ Time Expired";
+            else if (isDateExpired) statusText = "⌛ Date Expired";
             else if (k.isUsed) statusText = "✅ Active";
 
             const safeToken = escapeHtml(k.token);
             const safeDevice = escapeHtml(k.deviceId || "");
             const dateInputVal = toLocalInputValue(k.expiryDate);
+            const lastSeenText = k.lastSeen ? new Date(k.lastSeen).toLocaleString() : "Never";
+            const expiryText = k.expiryDate ? new Date(k.expiryDate).toLocaleString() : "N/A";
 
             html += `
                 <tr class="key-row">
-                    <td><b>${safeToken}</b></td>
                     <td>
-                        <form class="inline-form" method="POST" action="/update-device">
-                            <input type="hidden" name="token" value="${safeToken}" />
-                            <input type="text" name="deviceId" value="${safeDevice}" placeholder="Device ID" />
-                            <button type="submit" class="btn-save">Save ID</button>
+                        <form class="row-form" method="POST" action="/rename-token">
+                            <input type="hidden" name="oldToken" value="${safeToken}" />
+                            <input type="text" name="newToken" value="${safeToken}" style="width:110px;" required />
+                            <button type="submit" class="btn-sm btn-blue">Rename</button>
                         </form>
                     </td>
                     <td>
-                        <div><b>Login/Active:</b> ${k.isUsed ? stats.daysSinceLogin + ' din hue' : 'Not started'}</div>
-                        <div><b>Countdown:</b> ${stats.countdownText}</div>
-                        ${isLast2Days ? `<span class="warn-badge">⚠️ Last ${stats.daysRemaining} ${stats.daysRemaining === 1 ? 'Day' : 'Days'} Warning</span>` : ''}
+                        <form class="row-form" method="POST" action="/update-device">
+                            <input type="hidden" name="token" value="${safeToken}" />
+                            <input type="text" name="deviceId" value="${safeDevice}" placeholder="Device ID (empty = reset)" style="width:155px;" />
+                            <button type="submit" class="btn-sm btn-teal">Save ID</button>
+                        </form>
                     </td>
-                    <td>${statusText}<br><small style="color:#666;">${k.expiryDate ? new Date(k.expiryDate).toLocaleString() : 'N/A'}</small></td>
                     <td>
-                        <form class="inline-form" method="POST" action="/update-expiry">
+                        ${statusText}
+                        ${isLast2Days ? `<br><span class="warn-badge">⚠️ Last ${metrics.daysLeft} ${metrics.daysLeft === 1 ? 'Day' : 'Days'} Warning</span>` : ''}
+                    </td>
+                    <td>${metrics.usedDays} din</td>
+                    <td>${escapeHtml(lastSeenText)}</td>
+                    <td>${escapeHtml(expiryText)}</td>
+                    <td>
+                        <div class="row-form">
+                            <a href="/expire-token?token=${encodeURIComponent(k.token)}" class="btn-sm btn-red" onclick="return confirm('Kya aap sach mein is token ko expire karna chahte hain?');">Expire Now</a>
+                            <a href="/renew-token?token=${encodeURIComponent(k.token)}" class="btn-sm btn-green">Renew 30 Days</a>
+                        </div>
+                        <form class="row-form" method="POST" action="/set-days">
+                            <input type="hidden" name="token" value="${safeToken}" />
+                            <input type="number" name="days" value="${metrics.daysLeft}" style="width:52px;" />
+                            <button type="submit" class="btn-sm btn-teal">Set</button>
+                        </form>
+                        <form class="row-form" method="POST" action="/update-expiry">
                             <input type="hidden" name="token" value="${safeToken}" />
                             <input type="datetime-local" name="expiryDate" value="${dateInputVal}" required />
-                            <button type="submit" class="btn-save">Set Date</button>
+                            <button type="submit" class="btn-sm btn-teal">Save Date</button>
                         </form>
-                    </td>
-                    <td>
-                        <a href="/expire-token?token=${encodeURIComponent(k.token)}" class="btn-expire" onclick="return confirm('Kya aap sach mein is token ko expire karna chahte hain?');">Expire Now</a>
-                        <a href="/renew-token?token=${encodeURIComponent(k.token)}" class="btn-renew">Renew 30 Days</a>
                     </td>
                 </tr>
             `;
@@ -382,8 +470,7 @@ app.get('/admin', async (req, res) => {
                         const rows = document.querySelectorAll('#keysTable tr.key-row');
                         let visible = 0;
                         rows.forEach(row => {
-                            const text = row.innerText.toLowerCase();
-                            const show = !q || text.includes(q);
+                            const show = !q || row.innerText.toLowerCase().includes(q);
                             row.style.display = show ? '' : 'none';
                             if (show) visible++;
                         });
