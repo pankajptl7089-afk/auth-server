@@ -266,6 +266,31 @@ app.get('/expire-token', async (req, res) => {
     }
 });
 
+// --- 6B. ENABLE / UNEXPIRE TOKEN IMMEDIATELY ---
+app.get('/enable-token', async (req, res) => {
+    const { token } = req.query;
+    if (!token) return res.status(400).send("Token missing!");
+
+    try {
+        const keyData = await Key.findOne({ token });
+        if (!keyData) return res.status(404).send("Token not found");
+
+        const now = new Date();
+        keyData.manualExpire = false;
+        if (!keyData.expiryDate || new Date(keyData.expiryDate) <= now) {
+            keyData.expiryDate = new Date(now.getTime() + THIRTY_DAYS_MS);
+            if (!keyData.activatedAt) {
+                keyData.activatedAt = now;
+            }
+        }
+        await keyData.save();
+
+        res.redirect('/admin');
+    } catch (error) {
+        res.status(500).send("Error enabling token: " + error.message);
+    }
+});
+
 // --- 7. UPDATE DEVICE ID (EMPTY = RESET) ---
 app.post('/update-device', async (req, res) => {
     const { token, deviceId } = req.body;
@@ -375,6 +400,7 @@ app.get('/admin', async (req, res) => {
                     .btn-teal { background: #17a2b8; }
                     .btn-red { background: #dc3545; }
                     .btn-green { background: #28a745; }
+                    .btn-amber { background: #d97706; }
                     .warn-badge { display: inline-block; margin-top: 3px; padding: 2px 6px; border-radius: 4px; background: #fff3cd; color: #856404; font-weight: bold; font-size: 11px; }
                 </style>
             </head>
@@ -422,6 +448,10 @@ app.get('/admin', async (req, res) => {
             const lastSeenText = k.lastSeen ? new Date(k.lastSeen).toLocaleString() : "Never";
             const expiryText = k.expiryDate ? new Date(k.expiryDate).toLocaleString() : "N/A";
 
+            const toggleActionBtn = k.manualExpire
+                ? `<a href="/enable-token?token=${encodeURIComponent(k.token)}" class="btn-sm btn-amber" onclick="return confirm('Kya aap is token ko turant dobara chalu karna chahte hain?');">Enable Now</a>`
+                : `<a href="/expire-token?token=${encodeURIComponent(k.token)}" class="btn-sm btn-red" onclick="return confirm('Kya aap sach mein is token ko expire karna chahte hain?');">Expire Now</a>`;
+
             html += `
                 <tr class="key-row">
                     <td>
@@ -447,7 +477,7 @@ app.get('/admin', async (req, res) => {
                     <td>${escapeHtml(expiryText)}</td>
                     <td>
                         <div class="row-form">
-                            <a href="/expire-token?token=${encodeURIComponent(k.token)}" class="btn-sm btn-red" onclick="return confirm('Kya aap sach mein is token ko expire karna chahte hain?');">Expire Now</a>
+                            ${toggleActionBtn}
                             <a href="/renew-token?token=${encodeURIComponent(k.token)}" class="btn-sm btn-green">Renew 30 Days</a>
                         </div>
                         <form class="row-form" method="POST" action="/set-days">
