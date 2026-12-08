@@ -76,13 +76,14 @@ function getKeyMetrics(k, now = new Date()) {
         : (k.expiryDate ? new Date(new Date(k.expiryDate).getTime() - THIRTY_DAYS_MS) : null);
 
     const usedDays = (k.isUsed && startRef)
-        ? Math.max(0, Math.floor((now - startRef) / DAY_MS))
+        ? Math.min(30, Math.max(0, Math.floor((now - startRef) / DAY_MS)))
         : 0;
 
     const msLeft = k.expiryDate ? (new Date(k.expiryDate) - now) : 0;
     const daysLeft = msLeft > 0 ? Math.ceil(msLeft / DAY_MS) : 0;
+    const planProgress = `${usedDays} days out of 30`;
 
-    return { usedDays, daysLeft };
+    return { usedDays, daysLeft, planProgress };
 }
 
 // --- HELPER: VERIFY TOKEN HANDLER (GET & POST) ---
@@ -123,9 +124,10 @@ async function handleVerifyToken(req, res) {
             await keyData.save();
             return res.status(200).json({
                 status: "Success",
-                message: "Activated Successfully. Valid for 30 days.",
+                message: "Activated Successfully. Valid for 30 days (0 days out of 30).",
                 usedDays: 0,
-                daysRemaining: 30
+                daysRemaining: 30,
+                planProgress: "0 days out of 30"
             });
         }
 
@@ -139,9 +141,10 @@ async function handleVerifyToken(req, res) {
             const metrics = getKeyMetrics(keyData, now);
             return res.status(403).json({
                 status: "Expired",
-                message: "Your subscription plan end please renew plan",
+                message: `Your subscription plan end please renew plan (${metrics.planProgress})`,
                 usedDays: metrics.usedDays,
-                daysRemaining: 0
+                daysRemaining: 0,
+                planProgress: metrics.planProgress
             });
         }
 
@@ -152,16 +155,17 @@ async function handleVerifyToken(req, res) {
         const daysLeft = metrics.daysLeft;
         const shouldShowWarning = noticeData ? noticeData.showWarning === true : true;
 
-        let warningMsg = null;
+        let responseMessage = `Active (${metrics.planProgress})`;
         if (shouldShowWarning && daysLeft <= 2 && daysLeft > 0) {
-            warningMsg = `Warning: Your subscription will expire in ${daysLeft} ${daysLeft === 1 ? 'day' : 'days'}. Please renew your plan.`;
+            responseMessage = `Warning: Your subscription will expire in ${daysLeft} ${daysLeft === 1 ? 'day' : 'days'} (${metrics.planProgress}). Please renew your plan.`;
         }
 
         return res.status(200).json({
             status: "Success",
-            message: warningMsg || "Success",
+            message: responseMessage,
             usedDays: metrics.usedDays,
-            daysRemaining: daysLeft
+            daysRemaining: daysLeft,
+            planProgress: metrics.planProgress
         });
 
     } catch (error) {
@@ -384,7 +388,7 @@ app.get('/admin', async (req, res) => {
                         <button type="submit" class="btn-add">+ Add Key</button>
                     </form>
                     <div style="display:flex; gap:10px; align-items:center;">
-                        <input type="text" id="searchBox" placeholder="🔍 Token, Device ID ya Status search..." onkeyup="filterRows()" />
+                        <input type="text" id="searchBox" placeholder="🔍 Token, Device ID ya Status search..." oninput="filterRows()" onkeyup="filterRows()" />
                         <span id="countLabel" style="font-size:12.5px; color:#555;">Total: ${keys.length}</span>
                     </div>
                 </div>
@@ -438,7 +442,7 @@ app.get('/admin', async (req, res) => {
                         ${statusText}
                         ${isLast2Days ? `<br><span class="warn-badge">⚠️ Last ${metrics.daysLeft} ${metrics.daysLeft === 1 ? 'Day' : 'Days'} Warning</span>` : ''}
                     </td>
-                    <td>${metrics.usedDays} din</td>
+                    <td>${metrics.usedDays} din (${escapeHtml(metrics.planProgress)})</td>
                     <td>${escapeHtml(lastSeenText)}</td>
                     <td>${escapeHtml(expiryText)}</td>
                     <td>
@@ -466,16 +470,38 @@ app.get('/admin', async (req, res) => {
                 </div>
                 <script>
                     function filterRows() {
-                        const q = document.getElementById('searchBox').value.toLowerCase().trim();
+                        const inputEl = document.getElementById('searchBox');
+                        if (!inputEl) return;
+                        const q = inputEl.value.toLowerCase().trim();
                         const rows = document.querySelectorAll('#keysTable tr.key-row');
                         let visible = 0;
+
                         rows.forEach(row => {
-                            const show = !q || row.innerText.toLowerCase().includes(q);
+                            let rowText = (row.innerText || "").toLowerCase();
+                            row.querySelectorAll('input').forEach(inp => {
+                                if (inp.type !== 'hidden' && inp.value) {
+                                    rowText += " " + inp.value.toLowerCase();
+                                }
+                            });
+
+                            const show = !q || rowText.includes(q);
                             row.style.display = show ? '' : 'none';
                             if (show) visible++;
                         });
-                        document.getElementById('countLabel').innerText = 'Showing: ' + visible + ' / ' + rows.length;
+
+                        const countEl = document.getElementById('countLabel');
+                        if (countEl) {
+                            countEl.innerText = 'Showing: ' + visible + ' / ' + rows.length;
+                        }
                     }
+
+                    document.addEventListener('DOMContentLoaded', () => {
+                        const box = document.getElementById('searchBox');
+                        if (box) {
+                            box.addEventListener('input', filterRows);
+                            box.addEventListener('keyup', filterRows);
+                        }
+                    });
                 </script>
             </body>
             </html>
